@@ -1,10 +1,24 @@
 import os
+from pathlib import Path
+
 from nanovllm import LLM, SamplingParams
 from transformers import AutoTokenizer
 
 
+def resolve_model_path() -> str:
+    model_path = os.environ.get("NANOVLLM_MODEL", "~/huggingface/Qwen3-0.6B")
+    model_dir = Path(model_path).expanduser().resolve()
+    if not model_dir.is_dir():
+        raise FileNotFoundError(
+            "Model directory not found: "
+            f"{model_dir}\n"
+            "Set NANOVLLM_MODEL to a local Qwen3 model directory before debugging."
+        )
+    return str(model_dir)
+
+
 def main():
-    path = os.path.expanduser("~/huggingface/Qwen3-0.6B/")
+    path = resolve_model_path()
     tokenizer = AutoTokenizer.from_pretrained(path)
     llm = LLM(path, enforce_eager=True, tensor_parallel_size=1)
 

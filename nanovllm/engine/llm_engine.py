@@ -31,9 +31,13 @@ class LLMEngine:
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         config.eos = self.tokenizer.eos_token_id
         self.scheduler = Scheduler(config)
+        self.step_stats: list[dict] = []
+        self.last_metrics_summary: dict = {}
         atexit.register(self.exit)
 
     def exit(self):
+        if not hasattr(self, "model_runner"):
+            return
         self.model_runner.call("exit")
         del self.model_runner
         for p in self.ps:
@@ -53,6 +57,12 @@ class LLMEngine:
         num_tokens = sum(len(seq) for seq in seqs) if is_prefill else -len(seqs)
         return outputs, num_tokens
 
+    def get_metrics_summary(self) -> dict:
+        return self.last_metrics_summary
+
+    def get_step_stats(self) -> list[dict]:
+        return self.step_stats
+
     def is_finished(self):
         return self.scheduler.is_finished()
 
@@ -70,14 +80,24 @@ class LLMEngine:
             self.add_request(prompt, sp)
         outputs = {}
         prefill_throughput = decode_throughput = 0.
+        self.step_stats = []
         while not self.is_finished():
             t = perf_counter()
             output, num_tokens = self.step()
+            elapsed = perf_counter() - t
+            schedule_stats = dict(self.scheduler.last_schedule_stats)
+            self.step_stats.append({
+                "step_idx": len(self.step_stats),
+                "elapsed_s": elapsed,
+                "num_tokens": num_tokens,
+                "num_finished": len(output),
+                **schedule_stats,
+            })
             if use_tqdm:
                 if num_tokens > 0:
-                    prefill_throughput = num_tokens / (perf_counter() - t)
+                    prefill_throughput = num_tokens / elapsed
                 else:
-                    decode_throughput = -num_tokens / (perf_counter() - t)
+                    decode_throughput = -num_tokens / elapsed
                 pbar.set_postfix({
                     "Prefill": f"{int(prefill_throughput)}tok/s",
                     "Decode": f"{int(decode_throughput)}tok/s",
@@ -88,6 +108,19 @@ class LLMEngine:
                     pbar.update(1)
         outputs = [outputs[seq_id] for seq_id in sorted(outputs.keys())]
         outputs = [{"text": self.tokenizer.decode(token_ids), "token_ids": token_ids} for token_ids in outputs]
+        total_elapsed = sum(step["elapsed_s"] for step in self.step_stats)
+        total_prefill_tokens = sum(max(step["num_tokens"], 0) for step in self.step_stats)
+        total_decode_tokens = sum(max(-step["num_tokens"], 0) for step in self.step_stats)
+        self.last_metrics_summary = {
+            "num_requests": len(prompts),
+            "num_steps": len(self.step_stats),
+            "total_elapsed_s": total_elapsed,
+            "prefill_tokens": total_prefill_tokens,
+            "decode_tokens": total_decode_tokens,
+            "avg_prefill_toks_per_s": total_prefill_tokens / total_elapsed if total_elapsed else 0.0,
+            "avg_decode_toks_per_s": total_decode_tokens / total_elapsed if total_elapsed else 0.0,
+            **self.scheduler.get_stats(),
+        }
         if use_tqdm:
             pbar.close()
         return outputs
