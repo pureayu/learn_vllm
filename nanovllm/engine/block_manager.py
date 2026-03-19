@@ -60,17 +60,51 @@ class BlockManager:
         self.used_block_ids.remove(block_id)
         self.free_block_ids.append(block_id)
 
-    def can_allocate(self, seq: Sequence) -> bool:
-        return len(self.free_block_ids) >= seq.num_blocks
+    def num_new_blocks_needed(self, seq: Sequence, chunk_len: int) -> int:
+        covered_tokens = seq.num_computed_tokens + chunk_len
+        required_blocks = (covered_tokens + self.block_size - 1) // self.block_size
+        return max(0, required_blocks - len(seq.block_table))
 
-    def allocate(self, seq: Sequence):
-        assert not seq.block_table
+
+    def can_allocate(self, seq: Sequence, chunk_len: int) -> bool:
+        return len(self.free_block_ids) >= self.num_new_blocks_needed(seq, chunk_len)
+
+    def _finalize_full_blocks(self, seq: Sequence, covered_tokens: int):
+        covered_blocks = (covered_tokens + self.block_size - 1) // self.block_size
+        full_blocks = covered_tokens // self.block_size
+        for i in range(min(len(seq.block_table), full_blocks)):
+            block_id = seq.block_table[i]
+            block = self.blocks[block_id]
+            if block.hash != -1:
+                continue
+            token_ids = seq.block(i)
+            prefix = self.blocks[seq.block_table[i - 1]].hash if i > 0 else -1
+            h = self.compute_hash(token_ids, prefix)
+            block.update(h, token_ids)
+            self.hash_to_block_id[h] = block_id
+            self.completed_block_hashes += 1
+
+    def allocate(self, seq: Sequence, chunk_len: int):
+        covered_tokens = seq.num_computed_tokens + chunk_len
+        required_blocks = (covered_tokens + self.block_size - 1) // self.block_size
+        allocated_blocks = len(seq.block_table)
+        self._finalize_full_blocks(seq, covered_tokens)
+
+        if allocated_blocks >= required_blocks:
+            return
+
         h = -1
         cache_miss = False
-        for i in range(seq.num_blocks):
+        if allocated_blocks > 0:
+            prev_block = self.blocks[seq.block_table[allocated_blocks - 1]]
+            h = prev_block.hash
+            cache_miss = True
+
+        # 只有第一次分配时才尝试 prefix cache 复用；后续 chunk 只增量扩展 block table。
+        for i in range(allocated_blocks, required_blocks):
             token_ids = seq.block(i)
             h = self.compute_hash(token_ids, h) if len(token_ids) == self.block_size else -1
-            block_id = self.hash_to_block_id.get(h, -1)
+            block_id = self.hash_to_block_id.get(h, -1) if not cache_miss else -1
             if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
                 cache_miss = True
             if cache_miss:
@@ -113,15 +147,15 @@ class BlockManager:
             self.append_block_allocations += 1
             block_table.append(block_id)
         elif len(seq) % self.block_size == 0:
-            assert last_block.hash == -1
-            #假如新token后刚好满了，意味着可以计算hash了，取出最后一块的tokens进行计算
-            token_ids = seq.block(seq.num_blocks-1)
-            #前缀思想，当前block的hash继承了前面块的哈希值
-            prefix = self.blocks[block_table[-2]].hash if len(block_table) > 1 else -1
-            h = self.compute_hash(token_ids, prefix)
-            last_block.update(h, token_ids)
-            self.hash_to_block_id[h] = last_block.block_id
-            self.completed_block_hashes += 1
+            if last_block.hash == -1:
+                # 假如新token后刚好满了，意味着可以计算hash了，取出最后一块的tokens进行计算
+                token_ids = seq.block(seq.num_blocks-1)
+                # 前缀思想，当前block的hash继承了前面块的哈希值
+                prefix = self.blocks[block_table[-2]].hash if len(block_table) > 1 else -1
+                h = self.compute_hash(token_ids, prefix)
+                last_block.update(h, token_ids)
+                self.hash_to_block_id[h] = last_block.block_id
+                self.completed_block_hashes += 1
         else:
             assert last_block.hash == -1
 

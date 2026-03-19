@@ -1,8 +1,27 @@
 from collections import deque
+from dataclasses import dataclass, field
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager
+
+
+@dataclass
+class SchedulerOutput:
+    decode: list[Sequence] = field(default_factory=list)
+    prefill: list[tuple[Sequence, int]] = field(default_factory=list)
+
+    @property
+    def num_seqs(self):
+        return len(self.decode) + len(self.prefill)
+
+    @property
+    def num_tokens(self):
+        return len(self.decode) + sum(chunk_len for _, chunk_len in self.prefill)
+
+    @property
+    def is_empty(self):
+        return not self.decode and not self.prefill
 
 
 class Scheduler:
@@ -23,39 +42,15 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
-    def schedule(self) -> tuple[list[Sequence], bool]:
-        # prefill
-        scheduled_seqs = []
+    def schedule(self) -> SchedulerOutput:
+        output = SchedulerOutput()
         num_seqs = 0
         num_batched_tokens = 0
         preemptions = 0
-        while self.waiting and num_seqs < self.max_num_seqs:
-            seq = self.waiting[0]
-            if num_batched_tokens + len(seq) > self.max_num_batched_tokens or not self.block_manager.can_allocate(seq):
-                break
-            num_seqs += 1
-            self.block_manager.allocate(seq)
-            num_batched_tokens += len(seq) - seq.num_cached_tokens
-            seq.status = SequenceStatus.RUNNING
-            self.waiting.popleft()
-            self.running.append(seq)
-            scheduled_seqs.append(seq)
-        if scheduled_seqs:
-            self.last_schedule_stats = {
-                "is_prefill": True,
-                "num_seqs": len(scheduled_seqs),
-                "scheduled_tokens": num_batched_tokens,
-                "waiting": len(self.waiting),
-                "running": len(self.running),
-                "preemptions": preemptions,
-                **self.block_manager.get_stats(),
-            }
-            return scheduled_seqs, True
 
-        # decode
-        while self.running and num_seqs < self.max_num_seqs:
+        # decode first
+        while self.running and num_seqs < self.max_num_seqs and num_batched_tokens < self.max_num_batched_tokens:
             seq = self.running.popleft()
-            #如果即将生成的token要占用新块的话，判断当前空闲资源是否可以分配
             while not self.block_manager.can_append(seq):
                 if self.running:
                     self.preempt(self.running.pop())
@@ -66,21 +61,59 @@ class Scheduler:
                     break
             else:
                 num_seqs += 1
-                #为即将生成的decode产生的新token判断是否开辟新的块以及是否满了可以计算哈希
+                num_batched_tokens += 1
                 self.block_manager.may_append(seq)
-                scheduled_seqs.append(seq)
-        assert scheduled_seqs
-        self.running.extendleft(reversed(scheduled_seqs))
+                output.decode.append(seq)
+
+        self.running.extendleft(reversed(output.decode))
+
+        # use remaining token budget for prefill chunks
+        while self.waiting and num_seqs < self.max_num_seqs and num_batched_tokens < self.max_num_batched_tokens:
+            seq = self.waiting[0]
+            remaining_budget = self.max_num_batched_tokens - num_batched_tokens
+            remaining_tokens = seq.num_uncomputed_tokens
+            chunk_len = min(remaining_budget, remaining_tokens)
+            if chunk_len <= 0 or not self.block_manager.can_allocate(seq, chunk_len):
+                break
+
+            num_seqs += 1
+            self.block_manager.allocate(seq, chunk_len)
+            num_batched_tokens += chunk_len
+            self.waiting.popleft()
+
+            output.prefill.append((seq, chunk_len))
+
+        assert not output.is_empty
         self.last_schedule_stats = {
-            "is_prefill": False,
-            "num_seqs": len(scheduled_seqs),
-            "scheduled_tokens": len(scheduled_seqs),
+            "num_decode": len(output.decode),
+            "num_prefill": len(output.prefill),
+            "num_decode_tokens": len(output.decode),
+            "num_prefill_tokens": sum(chunk_len for _, chunk_len in output.prefill),
+            "num_seqs": output.num_seqs,
+            "scheduled_tokens": num_batched_tokens,
             "waiting": len(self.waiting),
             "running": len(self.running),
             "preemptions": preemptions,
             **self.block_manager.get_stats(),
         }
-        return scheduled_seqs, False
+        return output
+
+    #增加了对prefill的后处理，判断是否prefill结束，如果结束则转为running队列中
+    def postprocess_prefill(self, scheduled_items: list[tuple[Sequence, int]], token_ids: list[int]):
+        for (seq, chunk_len), token_id in zip(scheduled_items, token_ids):
+            seq.num_computed_tokens += chunk_len
+            if seq.is_prefill_finished:
+                seq.append_token(token_id)
+                seq.num_computed_tokens += 1
+                if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
+                    seq.status = SequenceStatus.FINISHED
+                    self.block_manager.deallocate(seq)
+                else:
+                    seq.status = SequenceStatus.RUNNING
+                    self.running.append(seq)
+            else:
+                seq.status = SequenceStatus.WAITING
+                self.waiting.append(seq)
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
@@ -91,6 +124,7 @@ class Scheduler:
     def postprocess(self, seqs: list[Sequence], token_ids: list[int]) -> list[bool]:
         for seq, token_id in zip(seqs, token_ids):
             seq.append_token(token_id)
+            seq.num_computed_tokens += 1
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)

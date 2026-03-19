@@ -27,6 +27,22 @@ class Sequence:
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
+        self.arrival_time = None
+        self.first_token_time = None
+        self.finish_time = None
+        self.num_computed_tokens = 0
+        #prompt中还有多少token没有被prefill
+
+        
+    @property
+    def num_uncomputed_tokens(self):
+        return max(0, self.num_prompt_tokens - self.num_computed_tokens)
+
+    #prompt是否prefill结束
+    @property
+    def is_prefill_finished(self):
+        return self.num_computed_tokens >= self.num_prompt_tokens
+    
 
     def __len__(self):
         return self.num_tokens
@@ -72,11 +88,17 @@ class Sequence:
         self.num_tokens += 1
 
     def __getstate__(self):
-        return (self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.block_table,
-                self.token_ids if self.num_completion_tokens == 0 else self.last_token)
+        return (
+            self.num_tokens,
+            self.num_prompt_tokens,
+            self.num_cached_tokens,
+            self.num_computed_tokens,
+            self.block_table,
+            self.token_ids if self.num_completion_tokens == 0 else self.last_token,
+        )
 
     def __setstate__(self, state):
-        self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.block_table = state[:-1]
+        self.num_tokens, self.num_prompt_tokens, self.num_cached_tokens, self.num_computed_tokens, self.block_table = state[:-1]
         if self.num_completion_tokens == 0:
             self.token_ids = state[-1]
         else:
