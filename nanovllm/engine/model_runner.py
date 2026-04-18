@@ -1,8 +1,10 @@
 import pickle
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
+from transformers import AutoConfig
 
 from nanovllm.config import Config
 from nanovllm.engine.sequence import Sequence
@@ -16,6 +18,7 @@ class ModelRunner:
 
     def __init__(self, config: Config, rank: int, event: Event | list[Event]):
         self.config = config
+        Sequence.block_size = config.kvcache_block_size
         hf_config = config.hf_config
         model_dtype = self.get_model_dtype()
         self.block_size = config.kvcache_block_size
@@ -23,6 +26,12 @@ class ModelRunner:
         self.world_size = config.tensor_parallel_size
         self.rank = rank
         self.event = event
+        self.enable_speculative = config.enable_speculative and self.world_size == 1
+        self.speculative_k = config.speculative_k
+        self.draft_model = None
+        self.draft_hf_config = None
+        self.draft_seq = None
+        self.draft_seq_id = None
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
@@ -31,8 +40,13 @@ class ModelRunner:
         torch.set_default_device("cuda")
         self.model = Qwen3ForCausalLM(hf_config)
         load_model(self.model, config.model)
+        if self.enable_speculative:
+            self.draft_hf_config = AutoConfig.from_pretrained(config.draft_model)
+            assert self.draft_hf_config.vocab_size == hf_config.vocab_size
+            self.draft_model = Qwen3ForCausalLM(self.draft_hf_config)
+            load_model(self.draft_model, config.draft_model)
         self.sampler = Sampler()
-        self.warmup_model()
+        self.warmup_model(self.model)
         self.allocate_kv_cache()
         if not self.enforce_eager:
             self.capture_cudagraph()
@@ -89,37 +103,57 @@ class ModelRunner:
         method = getattr(self, method_name, None)
         return method(*args)
 
-    def warmup_model(self):
+    def warmup_model(self, model):
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
         max_num_batched_tokens, max_model_len = self.config.max_num_batched_tokens, self.config.max_model_len
         num_seqs = min(max_num_batched_tokens // max_model_len, self.config.max_num_seqs)
         seqs = [Sequence([0] * max_model_len) for _ in range(num_seqs)]
         input_ids, positions = self.prepare_prefill([(seq, len(seq)) for seq in seqs])
-        self.run_model(input_ids, positions, True)
+        self.run_model_for(model, input_ids, positions, True)
         reset_context()
         torch.cuda.empty_cache()
+
+    def _allocate_kv_cache_for(self, model, hf_config, num_blocks: int):
+        model_dtype = self.get_model_dtype()
+        num_kv_heads = hf_config.num_key_value_heads // self.world_size
+        head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
+        assert num_blocks > 0
+        kv_cache = torch.empty(2, hf_config.num_hidden_layers, num_blocks, self.block_size, num_kv_heads, head_dim)
+        layer_id = 0
+        for module in model.modules():
+            if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
+                module.k_cache = kv_cache[0, layer_id]
+                module.v_cache = kv_cache[1, layer_id]
+                layer_id += 1
+        return kv_cache
 
     def allocate_kv_cache(self):
         config = self.config
         hf_config = config.hf_config
         model_dtype = self.get_model_dtype()
+        num_kv_heads = hf_config.num_key_value_heads // self.world_size
+        head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
+        target_block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * model_dtype.itemsize
+
+        draft_reserved_bytes = 0
+        self.draft_num_kvcache_blocks = 0
+        if self.enable_speculative:
+            draft_num_kv_heads = self.draft_hf_config.num_key_value_heads
+            draft_head_dim = getattr(self.draft_hf_config, "head_dim", self.draft_hf_config.hidden_size // self.draft_hf_config.num_attention_heads)
+            self.draft_num_kvcache_blocks = (config.max_model_len + self.speculative_k + self.block_size - 1) // self.block_size
+            draft_reserved_bytes = 2 * self.draft_hf_config.num_hidden_layers * self.draft_num_kvcache_blocks * self.block_size * draft_num_kv_heads * draft_head_dim * model_dtype.itemsize
+
         free, total = torch.cuda.mem_get_info()
         used = total - free
         peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
-        num_kv_heads = hf_config.num_key_value_heads // self.world_size
-        head_dim = getattr(hf_config, "head_dim", hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * model_dtype.itemsize
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
+        available = int(total * config.gpu_memory_utilization - used - peak + current - draft_reserved_bytes)
+        config.num_kvcache_blocks = available // target_block_bytes
         assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
-        layer_id = 0
-        for module in self.model.modules():
-            if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
-                module.k_cache = self.kv_cache[0, layer_id]
-                module.v_cache = self.kv_cache[1, layer_id]
-                layer_id += 1
+        self.kv_cache = self._allocate_kv_cache_for(self.model, hf_config, config.num_kvcache_blocks)
+        if self.enable_speculative:
+            self.draft_kv_cache = self._allocate_kv_cache_for(self.draft_model, self.draft_hf_config, self.draft_num_kvcache_blocks)
 
     def get_model_dtype(self):
         hf_config = self.config.hf_config
@@ -241,11 +275,107 @@ class ModelRunner:
         temperatures = torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
         return temperatures
 
-    @torch.inference_mode()
-    def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
-        if is_prefill or self.enforce_eager or input_ids.size(0) > 512:
-            return self.model.compute_logits(self.model(input_ids, positions))
+    def _compute_full_logits(self, model, hidden_states: torch.Tensor):
+        assert self.world_size == 1
+        return F.linear(hidden_states, model.lm_head.weight)
+
+    def _required_num_blocks(self, num_tokens: int) -> int:
+        return (num_tokens + self.block_size - 1) // self.block_size
+
+    def _build_shadow_sequence(self, seq: Sequence):
+        shadow = Sequence(list(seq.token_ids))
+        shadow.num_prompt_tokens = seq.num_prompt_tokens
+        shadow.temperature = seq.temperature
+        shadow.max_tokens = seq.max_tokens
+        shadow.ignore_eos = seq.ignore_eos
+        shadow.num_computed_tokens = seq.num_computed_tokens
+        shadow.block_table = list(seq.block_table)
+        return shadow
+
+    def _invalidate_draft_state(self, seq_id: int | None = None):
+        if seq_id is None or self.draft_seq_id == seq_id:
+            self.draft_seq = None
+            self.draft_seq_id = None
+
+    def invalidate_draft_state(self, seq_id: int | None = None):
+        self._invalidate_draft_state(seq_id)
+
+    def _rebuild_draft_state(self, seq: Sequence):
+        draft_seq = self._build_shadow_sequence(seq)
+        draft_seq.block_table = list(range(self._required_num_blocks(len(draft_seq))))
+        draft_seq.num_computed_tokens = 0
+        if len(draft_seq) > 0:
+            input_ids, positions = self.prepare_prefill([(draft_seq, len(draft_seq))])
+            self.run_model_for(self.draft_model, input_ids, positions, True)
+            reset_context()
+        draft_seq.num_computed_tokens = len(draft_seq)
+        self.draft_seq = draft_seq
+        self.draft_seq_id = seq.seq_id
+
+    def _ensure_draft_state(self, seq: Sequence):
+        if (
+            self.draft_seq is None
+            or self.draft_seq_id != seq.seq_id
+            or self.draft_seq.token_ids != seq.token_ids
+        ):
+            self._rebuild_draft_state(seq)
+
+    def _ensure_draft_capacity(self, seq: Sequence, extra_tokens: int):
+        required_blocks = self._required_num_blocks(len(seq) + extra_tokens)
+        while len(seq.block_table) < required_blocks:
+            seq.block_table.append(len(seq.block_table))
+
+    def _run_argmax_decode(self, model, seq: Sequence) -> int:
+        input_ids, positions = self.prepare_decode([seq])
+        logits = self.run_model_for(model, input_ids, positions, False)
+        token_id = logits.argmax(dim=-1).item()
+        reset_context()
+        return token_id
+
+    def _draft_propose(self, seq: Sequence) -> list[int]:
+        self._ensure_draft_state(seq)
+        proposed = []
+        for _ in range(self.speculative_k):
+            self._ensure_draft_capacity(self.draft_seq, 1)
+            token_id = self._run_argmax_decode(self.draft_model, self.draft_seq)
+            proposed.append(token_id)
+            self.draft_seq.append_token(token_id)
+            self.draft_seq.num_computed_tokens += 1
+        return proposed
+
+    def _verify_draft_tokens(self, seq: Sequence, draft_token_ids: list[int], borrowed_block_ids: list[int]) -> list[int]:
+        verify_seq = self._build_shadow_sequence(seq)
+        verify_seq.block_table.extend(borrowed_block_ids)
+        for token_id in draft_token_ids:
+            verify_seq.append_token(token_id)
+        input_ids, positions = self.prepare_prefill([(verify_seq, len(draft_token_ids))])
+        hidden_states = self.run_model_for(self.model, input_ids, positions, True, return_hidden=True)
+        logits = self._compute_full_logits(self.model, hidden_states)
+        token_ids = logits.argmax(dim=-1).tolist()
+        reset_context()
+        return token_ids
+
+    def run_speculative(self, seq: Sequence, borrowed_block_ids: list[int]):
+        draft_token_ids = self._draft_propose(seq)
+        target_token_ids = self._verify_draft_tokens(seq, draft_token_ids, borrowed_block_ids)
+
+        accepted_len = 0
+        for draft_token_id, target_token_id in zip(draft_token_ids, target_token_ids):
+            if draft_token_id != target_token_id:
+                break
+            accepted_len += 1
+
+        if accepted_len < len(draft_token_ids):
+            committed_token_ids = draft_token_ids[:accepted_len] + [target_token_ids[accepted_len]]
+            self._invalidate_draft_state(seq.seq_id)
         else:
+            committed_token_ids = draft_token_ids
+
+        return committed_token_ids, accepted_len, len(draft_token_ids)
+
+    @torch.inference_mode()
+    def run_model_for(self, model, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool, return_hidden: bool = False):
+        if model is self.model and not return_hidden and not is_prefill and not self.enforce_eager and input_ids.size(0) <= 512:
             bs = input_ids.size(0)
             context = get_context()
             graph = self.graphs[next(x for x in self.graph_bs if x >= bs)]
@@ -260,6 +390,17 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
+        hidden_states = model(input_ids, positions)
+        if return_hidden:
+            return hidden_states
+        if model is self.model or is_prefill:
+            return model.compute_logits(hidden_states)
+        else:
+            return self._compute_full_logits(model, hidden_states)
+
+    def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
+        return self.run_model_for(self.model, input_ids, positions, is_prefill)
+
     def run(self, scheduled_items: list[tuple[Sequence, int]], is_prefill: bool) -> list[int]:
         if is_prefill:
             input_ids, positions = self.prepare_prefill(scheduled_items)
@@ -268,9 +409,9 @@ class ModelRunner:
             seqs = [seq for seq, _ in scheduled_items]
             input_ids, positions = self.prepare_decode(seqs)
 
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
         logits = self.run_model(input_ids, positions, is_prefill)
         if self.rank == 0:
+            temperatures = self.prepare_sample(seqs)
             token_ids = self.sampler(logits, temperatures).tolist()
         else:
             token_ids = None

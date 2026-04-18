@@ -29,12 +29,32 @@ class Scheduler:
     def __init__(self, config: Config):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
+        self.long_prefill_token_threshold = config.long_prefill_token_threshold
         self.eos = config.eos
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.num_preemptions = 0
         self.last_schedule_stats: dict = {}
+
+    def _get_num_new_tokens(self, seq: Sequence, token_budget: int) -> int:
+        num_new_tokens = min(seq.num_schedulable_tokens, token_budget)
+        if not seq.is_prefill_phase:
+            return num_new_tokens
+        # 这条请求在当前这一轮调度里，准备新推进多少个 token 去执行。
+        num_new_tokens = min(num_new_tokens, self.long_prefill_token_threshold)
+        block_size = self.block_manager.block_size
+        last_cache_position = seq.num_prompt_tokens - seq.num_prompt_tokens % block_size
+        num_computed_tokens_after_sched = seq.num_computed_tokens + num_new_tokens
+        # 当前的chunk size是self.long_prefill_token_threshold，即768
+        if num_new_tokens < block_size:
+            return num_new_tokens
+        if num_computed_tokens_after_sched < last_cache_position:
+            aligned_tokens = num_new_tokens // block_size * block_size
+            return max(block_size, aligned_tokens)
+        if seq.num_computed_tokens < last_cache_position < num_computed_tokens_after_sched:
+            return last_cache_position - seq.num_computed_tokens
+        return num_new_tokens
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -51,6 +71,9 @@ class Scheduler:
         # decode first
         while self.running and num_seqs < self.max_num_seqs and num_batched_tokens < self.max_num_batched_tokens:
             seq = self.running.popleft()
+            num_new_tokens = self._get_num_new_tokens(seq, self.max_num_batched_tokens - num_batched_tokens)
+            if num_new_tokens <= 0:
+                continue
             while not self.block_manager.can_append(seq):
                 if self.running:
                     self.preempt(self.running.pop())
@@ -61,7 +84,7 @@ class Scheduler:
                     break
             else:
                 num_seqs += 1
-                num_batched_tokens += 1
+                num_batched_tokens += num_new_tokens
                 self.block_manager.may_append(seq)
                 output.decode.append(seq)
 
@@ -70,10 +93,8 @@ class Scheduler:
         # use remaining token budget for prefill chunks
         while self.waiting and num_seqs < self.max_num_seqs and num_batched_tokens < self.max_num_batched_tokens:
             seq = self.waiting[0]
-            remaining_budget = self.max_num_batched_tokens - num_batched_tokens
-            remaining_tokens = seq.num_uncomputed_tokens
-            chunk_len = min(remaining_budget, remaining_tokens)
-            if chunk_len <= 0 or not self.block_manager.can_allocate(seq, chunk_len):
+            chunk_len = self._get_num_new_tokens(seq, self.max_num_batched_tokens - num_batched_tokens)
+            if chunk_len <= 0 or not seq.is_prefill_phase or not self.block_manager.can_allocate(seq, chunk_len):
                 break
 
             num_seqs += 1
@@ -98,7 +119,7 @@ class Scheduler:
         }
         return output
 
-    #增加了对prefill的后处理，判断是否prefill结束，如果结束则转为running队列中
+    # 增加了对prefill的后处理，判断是否prefill结束，如果结束则转为running队列中
     def postprocess_prefill(self, scheduled_items: list[tuple[Sequence, int]], token_ids: list[int]):
         for (seq, chunk_len), token_id in zip(scheduled_items, token_ids):
             seq.num_computed_tokens += chunk_len

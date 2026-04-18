@@ -6,7 +6,11 @@ from transformers import AutoConfig
 @dataclass
 class Config:
     model: str
+    draft_model: str | None = None
+    enable_speculative: bool = False
+    speculative_k: int = 4
     max_num_batched_tokens: int = 16384
+    long_prefill_token_threshold: int = 768
     max_num_seqs: int = 512
     max_model_len: int = 4096
     gpu_memory_utilization: float = 0.9
@@ -19,8 +23,14 @@ class Config:
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
+        if self.draft_model is not None:
+            assert os.path.isdir(self.draft_model)
         assert self.kvcache_block_size % 256 == 0
         assert 1 <= self.tensor_parallel_size <= 8
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(self.max_model_len, self.hf_config.max_position_embeddings)
         assert self.max_num_batched_tokens >= self.max_model_len
+        assert self.long_prefill_token_threshold > 0
+        assert self.speculative_k > 0
+        if self.enable_speculative:
+            assert self.draft_model is not None

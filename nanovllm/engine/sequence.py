@@ -38,10 +38,23 @@ class Sequence:
     def num_uncomputed_tokens(self):
         return max(0, self.num_prompt_tokens - self.num_computed_tokens)
 
-    #prompt是否prefill结束
     @property
     def is_prefill_finished(self):
         return self.num_computed_tokens >= self.num_prompt_tokens
+
+    @property
+    def is_prefill_phase(self):
+        return self.num_computed_tokens < self.num_prompt_tokens
+
+    @property
+    def num_tokens_with_placeholder(self):
+        if self.is_prefill_finished:
+            return self.num_tokens + 1
+        return self.num_prompt_tokens
+
+    @property
+    def num_schedulable_tokens(self):
+        return max(0, self.num_tokens_with_placeholder - self.num_computed_tokens)
     
 
     def __len__(self):

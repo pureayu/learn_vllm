@@ -72,6 +72,9 @@ def main():
     parser.add_argument("--long-first", action="store_true")
     parser.add_argument("--enforce-eager", action="store_true")
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
+    parser.add_argument("--long-prefill-token-threshold", type=int, default=768)
+    parser.add_argument("--max-prefill-chunk-tokens", dest="legacy_max_prefill_chunk_tokens", type=int)
+    parser.add_argument("--kvcache-block-size", type=int, default=256)
     parser.add_argument("--short-prompt-len", type=int, default=64)
     parser.add_argument("--short-output-len", type=int, default=64)
     parser.add_argument("--medium-prompt-len", type=int, default=256)
@@ -83,6 +86,8 @@ def main():
         default="/home/pureayu/nano_vllm/results",
     )
     args = parser.parse_args()
+    if args.legacy_max_prefill_chunk_tokens is not None:
+        args.long_prefill_token_threshold = args.legacy_max_prefill_chunk_tokens
 
     prompts, sampling_params = build_workload(args)
     if args.long_first:
@@ -99,6 +104,8 @@ def main():
         args.model,
         enforce_eager=args.enforce_eager,
         tensor_parallel_size=args.tensor_parallel_size,
+        long_prefill_token_threshold=args.long_prefill_token_threshold,
+        kvcache_block_size=args.kvcache_block_size,
     )
     try:
         if args.arrival_interval_ms > 0:
@@ -134,6 +141,8 @@ def main():
         "model": args.model,
         "enforce_eager": args.enforce_eager,
         "tensor_parallel_size": args.tensor_parallel_size,
+        "long_prefill_token_threshold": args.long_prefill_token_threshold,
+        "kvcache_block_size": args.kvcache_block_size,
         "short_prompt_len": args.short_prompt_len,
         "short_output_len": args.short_output_len,
         "medium_prompt_len": args.medium_prompt_len,

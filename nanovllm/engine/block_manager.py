@@ -65,7 +65,6 @@ class BlockManager:
         required_blocks = (covered_tokens + self.block_size - 1) // self.block_size
         return max(0, required_blocks - len(seq.block_table))
 
-
     def can_allocate(self, seq: Sequence, chunk_len: int) -> bool:
         return len(self.free_block_ids) >= self.num_new_blocks_needed(seq, chunk_len)
 
@@ -92,8 +91,8 @@ class BlockManager:
 
         if allocated_blocks >= required_blocks:
             return
-
-        h = -1
+        
+        h = -1  # 只要这不是第一次给这条序列分配 block，就不要再尝试 prefix cache 复用了。
         cache_miss = False
         if allocated_blocks > 0:
             prev_block = self.blocks[seq.block_table[allocated_blocks - 1]]
