@@ -277,7 +277,15 @@ class ModelRunner:
 
     def _compute_full_logits(self, model, hidden_states: torch.Tensor):
         assert self.world_size == 1
-        return F.linear(hidden_states, model.lm_head.weight)
+        # F.linear on inference tensors can still hit autograd bookkeeping paths.
+        return F.linear(hidden_states.clone(), model.lm_head.weight.detach())
+
+    def _sample_from_probs(self, probs: torch.Tensor) -> int:
+        probs = probs.float()
+        return torch.multinomial(probs, num_samples=1).item()
+
+    def _logits_to_probs(self, logits: torch.Tensor, temperature: float) -> torch.Tensor:
+        return torch.softmax(logits.float() / temperature, dim=-1)
 
     def _required_num_blocks(self, num_tokens: int) -> int:
         return (num_tokens + self.block_size - 1) // self.block_size
@@ -325,52 +333,92 @@ class ModelRunner:
         while len(seq.block_table) < required_blocks:
             seq.block_table.append(len(seq.block_table))
 
-    def _run_argmax_decode(self, model, seq: Sequence) -> int:
+    def _run_draft_decode(self, seq: Sequence) -> tuple[torch.Tensor, int]:
         input_ids, positions = self.prepare_decode([seq])
-        logits = self.run_model_for(model, input_ids, positions, False)
-        token_id = logits.argmax(dim=-1).item()
+        logits = self.run_model_for(self.draft_model, input_ids, positions, False)[0]
+        probs = self._logits_to_probs(logits, seq.temperature)
+        token_id = self._sample_from_probs(probs)
         reset_context()
-        return token_id
+        return logits, token_id
 
-    def _draft_propose(self, seq: Sequence) -> list[int]:
+    def _draft_propose(self, seq: Sequence) -> tuple[list[int], torch.Tensor]:
         self._ensure_draft_state(seq)
         proposed = []
+        draft_logits = []
         for _ in range(self.speculative_k):
             self._ensure_draft_capacity(self.draft_seq, 1)
-            token_id = self._run_argmax_decode(self.draft_model, self.draft_seq)
+            logits, token_id = self._run_draft_decode(self.draft_seq)
+            draft_logits.append(logits)
             proposed.append(token_id)
             self.draft_seq.append_token(token_id)
             self.draft_seq.num_computed_tokens += 1
-        return proposed
+        return proposed, torch.stack(draft_logits, dim=0)
 
-    def _verify_draft_tokens(self, seq: Sequence, draft_token_ids: list[int], borrowed_block_ids: list[int]) -> list[int]:
+    def _verify_draft_tokens(self, seq: Sequence, draft_token_ids: list[int], borrowed_block_ids: list[int]) -> torch.Tensor:
         verify_seq = self._build_shadow_sequence(seq)
+        # To score draft[d_i], the query inputs must be:
+        # [last_token] + draft[:k], yielding logits for draft[0:k] plus one bonus token.
+        verify_seq.num_computed_tokens = max(0, seq.num_computed_tokens - 1)
         verify_seq.block_table.extend(borrowed_block_ids)
         for token_id in draft_token_ids:
             verify_seq.append_token(token_id)
-        input_ids, positions = self.prepare_prefill([(verify_seq, len(draft_token_ids))])
+        input_ids, positions = self.prepare_prefill([(verify_seq, len(draft_token_ids) + 1)])
         hidden_states = self.run_model_for(self.model, input_ids, positions, True, return_hidden=True)
         logits = self._compute_full_logits(self.model, hidden_states)
-        token_ids = logits.argmax(dim=-1).tolist()
         reset_context()
-        return token_ids
+        return logits
+
+    def _sample_residual_token(
+        self,
+        target_probs: torch.Tensor,
+        draft_probs: torch.Tensor,
+    ) -> int:
+        residual_probs = torch.clamp(target_probs - draft_probs, min=0.0)
+        residual_sum = residual_probs.sum()
+        if residual_sum <= 1e-12:
+            return self._sample_from_probs(target_probs)
+        residual_probs = residual_probs / residual_sum
+        return self._sample_from_probs(residual_probs)
+
+    def _rejection_sample(
+        self,
+        seq: Sequence,
+        draft_token_ids: list[int],
+        draft_logits: torch.Tensor,
+        target_logits: torch.Tensor,
+    ) -> tuple[list[int], int]:
+        draft_probs = self._logits_to_probs(draft_logits, seq.temperature)
+        target_probs = self._logits_to_probs(target_logits, seq.temperature)
+
+        committed_token_ids = []
+        accepted_len = 0
+        for i, draft_token_id in enumerate(draft_token_ids):
+            draft_prob = draft_probs[i, draft_token_id].item()
+            target_prob = target_probs[i, draft_token_id].item()
+            accept_prob = min(1.0, target_prob / max(draft_prob, 1e-12))
+            if torch.rand((), device=target_probs.device).item() <= accept_prob:
+                committed_token_ids.append(draft_token_id)
+                accepted_len += 1
+                continue
+
+            residual_token_id = self._sample_residual_token(target_probs[i], draft_probs[i])
+            committed_token_ids.append(residual_token_id)
+            return committed_token_ids, accepted_len
+
+        bonus_token_id = self._sample_from_probs(target_probs[len(draft_token_ids)])
+        committed_token_ids.append(bonus_token_id)
+        return committed_token_ids, accepted_len
 
     def run_speculative(self, seq: Sequence, borrowed_block_ids: list[int]):
-        draft_token_ids = self._draft_propose(seq)
-        target_token_ids = self._verify_draft_tokens(seq, draft_token_ids, borrowed_block_ids)
-
-        accepted_len = 0
-        for draft_token_id, target_token_id in zip(draft_token_ids, target_token_ids):
-            if draft_token_id != target_token_id:
-                break
-            accepted_len += 1
-
-        if accepted_len < len(draft_token_ids):
-            committed_token_ids = draft_token_ids[:accepted_len] + [target_token_ids[accepted_len]]
-            self._invalidate_draft_state(seq.seq_id)
-        else:
-            committed_token_ids = draft_token_ids
-
+        draft_token_ids, draft_logits = self._draft_propose(seq)
+        target_logits = self._verify_draft_tokens(seq, draft_token_ids, borrowed_block_ids)
+        committed_token_ids, accepted_len = self._rejection_sample(
+            seq,
+            draft_token_ids,
+            draft_logits,
+            target_logits,
+        )
+        self._invalidate_draft_state(seq.seq_id)
         return committed_token_ids, accepted_len, len(draft_token_ids)
 
     @torch.inference_mode()

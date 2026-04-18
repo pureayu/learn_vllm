@@ -238,7 +238,7 @@ class LLMEngine:
             seq.block_table.append(block_id)
 
     def _run_speculative_decode(self, seq: Sequence):
-        borrowed_block_ids = self._borrow_speculative_block_ids(seq, self.speculative_k)
+        borrowed_block_ids = self._borrow_speculative_block_ids(seq, self.speculative_k + 1)
         if borrowed_block_ids is None:
             decode_items = [(seq, 1)]
             decode_token_ids = self.model_runner.call("run", decode_items, False)
