@@ -31,6 +31,10 @@ class Sequence:
         self.first_token_time = None
         self.finish_time = None
         self.num_computed_tokens = 0
+        self.speculative_num_drafts = 0
+        self.speculative_num_accepted_tokens = 0
+        self.speculative_acceptance_ema = 1.0
+        self.speculative_disabled = False
         #prompt中还有多少token没有被prefill
 
         

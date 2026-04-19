@@ -32,6 +32,9 @@ class LLMEngine:
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         self.enable_speculative = config.enable_speculative and config.tensor_parallel_size == 1
         self.speculative_k = config.speculative_k
+        self.speculative_disable_after = config.speculative_disable_after
+        self.speculative_min_acceptance = config.speculative_min_acceptance
+        self.speculative_acceptance_alpha = config.speculative_acceptance_alpha
         if self.enable_speculative:
             draft_tokenizer = AutoTokenizer.from_pretrained(config.draft_model, use_fast=True)
             assert draft_tokenizer.get_vocab() == self.tokenizer.get_vocab()
@@ -138,6 +141,7 @@ class LLMEngine:
             "speculative_num_accepted_tokens": 0,
             "speculative_num_accepted_tokens_per_pos": [0] * self.speculative_k,
             "speculative_committed_tokens": 0,
+            "speculative_disabled_requests": 0,
         }
 
     def _update_request_timestamps(self, step_end: float):
@@ -207,6 +211,7 @@ class LLMEngine:
             "speculative_num_accepted_tokens": num_accepted_tokens,
             "speculative_num_accepted_tokens_per_pos": list(self.speculative_metrics["speculative_num_accepted_tokens_per_pos"]),
             "speculative_committed_tokens": self.speculative_metrics["speculative_committed_tokens"],
+            "speculative_disabled_requests": self.speculative_metrics["speculative_disabled_requests"],
             "speculative_proposed_tokens": num_draft_tokens,
             "speculative_accepted_tokens": num_accepted_tokens,
             "speculative_acceptance_rate": (
@@ -229,7 +234,31 @@ class LLMEngine:
         return (num_tokens + block_size - 1) // block_size
 
     def _should_run_speculative(self, schedule_output) -> bool:
-        return self.enable_speculative and not schedule_output.prefill and len(schedule_output.decode) > 0
+        return (
+            self.enable_speculative
+            and not schedule_output.prefill
+            and any(not seq.speculative_disabled for seq in schedule_output.decode)
+        )
+
+    def _update_speculative_gate(self, seq: Sequence, accepted_len: int):
+        if not self.enable_speculative or seq.speculative_disabled:
+            return
+        seq.speculative_num_drafts += 1
+        seq.speculative_num_accepted_tokens += accepted_len
+        observed_acceptance = accepted_len / max(self.speculative_k, 1)
+        seq.speculative_acceptance_ema = (
+            self.speculative_acceptance_alpha * observed_acceptance
+            + (1.0 - self.speculative_acceptance_alpha) * seq.speculative_acceptance_ema
+        )
+        cumulative_acceptance = seq.speculative_num_accepted_tokens / seq.speculative_num_drafts
+        if (
+            self.speculative_disable_after > 0
+            and seq.speculative_num_drafts >= self.speculative_disable_after
+            and cumulative_acceptance < self.speculative_min_acceptance
+        ):
+            seq.speculative_disabled = True
+            self.model_runner.invalidate_draft_state(seq.seq_id)
+            self.speculative_metrics["speculative_disabled_requests"] += 1
 
     def _run_speculative_decode_batch(self, seqs: list[Sequence]) -> dict:
         spec_stats = {
@@ -247,6 +276,9 @@ class LLMEngine:
         fallback_seqs = []
 
         for seq in seqs:
+            if seq.speculative_disabled:
+                fallback_seqs.append(seq)
+                continue
             required_blocks = self._required_num_blocks(len(seq) + self.speculative_k + 1)
             needed_blocks = max(0, required_blocks - len(seq.block_table))
             if next_free_idx + needed_blocks > len(free_block_ids):
@@ -275,6 +307,7 @@ class LLMEngine:
                 accepted_len,
                 proposed_len,
             )
+            self._update_speculative_gate(seq, accepted_len)
             spec_stats["speculative_used"] = spec_stats["speculative_used"] or used_speculative
             spec_stats["speculative_num_drafts"] += 1
             spec_stats["speculative_num_draft_tokens"] += proposed_len
