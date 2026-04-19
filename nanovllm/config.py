@@ -20,9 +20,6 @@ class Config:
     eos: int = -1
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
-    speculative_disable_after: int = 8
-    speculative_min_acceptance: float = 0.75
-    speculative_acceptance_alpha: float = 0.5
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
@@ -35,8 +32,5 @@ class Config:
         assert self.max_num_batched_tokens >= self.max_model_len
         assert self.long_prefill_token_threshold > 0
         assert self.speculative_k > 0
-        assert self.speculative_disable_after >= 0
-        assert 0.0 <= self.speculative_min_acceptance <= 1.0
-        assert 0.0 < self.speculative_acceptance_alpha <= 1.0
         if self.enable_speculative:
             assert self.draft_model is not None
