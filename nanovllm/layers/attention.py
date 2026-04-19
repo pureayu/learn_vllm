@@ -59,6 +59,24 @@ class Attention(nn.Module):
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
+        if not context.is_prefill and context.decode_query_len > 1:
+            q_len = context.decode_query_len
+            batch_size = q.size(0) // q_len
+            q = q.view(batch_size, q_len, self.num_heads, self.head_dim)
+            k = k.view(batch_size, q_len, self.num_kv_heads, self.head_dim)
+            v = v.view(batch_size, q_len, self.num_kv_heads, self.head_dim)
+            o = flash_attn_with_kvcache(
+                q,
+                k_cache,
+                v_cache,
+                k=k,
+                v=v,
+                cache_seqlens=context.context_lens,
+                block_table=context.block_tables,
+                softmax_scale=self.scale,
+                causal=True,
+            )
+            return o.reshape(batch_size * q_len, self.num_heads, self.head_dim)
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
         if context.is_prefill:

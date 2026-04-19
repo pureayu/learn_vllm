@@ -140,7 +140,11 @@ class BlockManager:
         block_table = seq.block_table
         last_block = self.blocks[block_table[-1]]
         if len(seq) % self.block_size == 1:
-            assert last_block.hash != -1
+            # Speculative decoding can append multiple tokens at once and leave
+            # the current decode step at the first token of a not-yet-full
+            # block. In that case we can continue using the current block.
+            if last_block.hash == -1:
+                return
             block_id = self.free_block_ids[0]
             self._allocate_block(block_id)
             self.append_block_allocations += 1

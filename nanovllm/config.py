@@ -8,7 +8,7 @@ class Config:
     model: str
     draft_model: str | None = None
     enable_speculative: bool = False
-    speculative_k: int = 4
+    speculative_k: int = 1
     max_num_batched_tokens: int = 16384
     long_prefill_token_threshold: int = 768
     max_num_seqs: int = 512

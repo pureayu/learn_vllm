@@ -83,14 +83,7 @@ class LLMEngine:
         else:
             if schedule_output.decode:
                 if self._should_run_speculative(schedule_output):
-                    seq = schedule_output.decode[0]
-                    committed_token_ids, accepted_len, proposed_len, used_speculative = self._run_speculative_decode(seq)
-                    spec_stats = {
-                        "speculative_used": used_speculative,
-                        "speculative_proposed_tokens": proposed_len,
-                        "speculative_accepted_tokens": accepted_len,
-                        "speculative_committed_tokens": len(committed_token_ids),
-                    }
+                    spec_stats = self._run_speculative_decode_batch(schedule_output.decode)
                 else:
                     decode_items = [(seq, 1) for seq in schedule_output.decode]
                     decode_token_ids = self.model_runner.call("run", decode_items, False)
@@ -140,8 +133,10 @@ class LLMEngine:
         self.requests = {}
         self.speculative_metrics = {
             "speculative_steps": 0,
-            "speculative_proposed_tokens": 0,
-            "speculative_accepted_tokens": 0,
+            "speculative_num_drafts": 0,
+            "speculative_num_draft_tokens": 0,
+            "speculative_num_accepted_tokens": 0,
+            "speculative_num_accepted_tokens_per_pos": [0] * self.speculative_k,
             "speculative_committed_tokens": 0,
         }
 
@@ -158,8 +153,11 @@ class LLMEngine:
             schedule_stats["num_decode_tokens"] = spec_stats["speculative_committed_tokens"]
             schedule_stats["scheduled_tokens"] = schedule_stats.get("num_prefill_tokens", 0) + spec_stats["speculative_committed_tokens"]
             self.speculative_metrics["speculative_steps"] += 1
-            self.speculative_metrics["speculative_proposed_tokens"] += spec_stats["speculative_proposed_tokens"]
-            self.speculative_metrics["speculative_accepted_tokens"] += spec_stats["speculative_accepted_tokens"]
+            self.speculative_metrics["speculative_num_drafts"] += spec_stats["speculative_num_drafts"]
+            self.speculative_metrics["speculative_num_draft_tokens"] += spec_stats["speculative_num_draft_tokens"]
+            self.speculative_metrics["speculative_num_accepted_tokens"] += spec_stats["speculative_num_accepted_tokens"]
+            for i, count in enumerate(spec_stats["speculative_num_accepted_tokens_per_pos"]):
+                self.speculative_metrics["speculative_num_accepted_tokens_per_pos"][i] += count
             self.speculative_metrics["speculative_committed_tokens"] += spec_stats["speculative_committed_tokens"]
         self.step_stats.append({
             "step_idx": len(self.step_stats),
@@ -188,6 +186,9 @@ class LLMEngine:
         total_decode_tokens = sum(step.get("num_decode_tokens", 0) for step in self.step_stats)
         ttfts = [m["ttft_s"] for m in self.request_metrics if m["ttft_s"] is not None]
         e2e_latencies = [m["e2e_latency_s"] for m in self.request_metrics if m["e2e_latency_s"] is not None]
+        num_drafts = self.speculative_metrics["speculative_num_drafts"]
+        num_draft_tokens = self.speculative_metrics["speculative_num_draft_tokens"]
+        num_accepted_tokens = self.speculative_metrics["speculative_num_accepted_tokens"]
         self.last_metrics_summary = {
             "num_requests": num_requests,
             "num_steps": len(self.step_stats),
@@ -201,16 +202,24 @@ class LLMEngine:
             "e2e_p50_s": self._percentile(e2e_latencies, 0.50),
             "e2e_p95_s": self._percentile(e2e_latencies, 0.95),
             "speculative_steps": self.speculative_metrics["speculative_steps"],
-            "speculative_proposed_tokens": self.speculative_metrics["speculative_proposed_tokens"],
-            "speculative_accepted_tokens": self.speculative_metrics["speculative_accepted_tokens"],
+            "speculative_num_drafts": num_drafts,
+            "speculative_num_draft_tokens": num_draft_tokens,
+            "speculative_num_accepted_tokens": num_accepted_tokens,
+            "speculative_num_accepted_tokens_per_pos": list(self.speculative_metrics["speculative_num_accepted_tokens_per_pos"]),
             "speculative_committed_tokens": self.speculative_metrics["speculative_committed_tokens"],
+            "speculative_proposed_tokens": num_draft_tokens,
+            "speculative_accepted_tokens": num_accepted_tokens,
             "speculative_acceptance_rate": (
-                self.speculative_metrics["speculative_accepted_tokens"] / self.speculative_metrics["speculative_proposed_tokens"]
-                if self.speculative_metrics["speculative_proposed_tokens"] else 0.0
+                num_accepted_tokens / num_draft_tokens
+                if num_draft_tokens else 0.0
             ),
             "speculative_avg_accepted_tokens": (
-                self.speculative_metrics["speculative_accepted_tokens"] / self.speculative_metrics["speculative_steps"]
-                if self.speculative_metrics["speculative_steps"] else 0.0
+                num_accepted_tokens / num_drafts
+                if num_drafts else 0.0
+            ),
+            "speculative_mean_acceptance_length": (
+                1.0 + num_accepted_tokens / num_drafts
+                if num_drafts else 0.0
             ),
             **self.scheduler.get_stats(),
         }
@@ -220,7 +229,60 @@ class LLMEngine:
         return (num_tokens + block_size - 1) // block_size
 
     def _should_run_speculative(self, schedule_output) -> bool:
-        return self.enable_speculative and not schedule_output.prefill and len(schedule_output.decode) == 1
+        return self.enable_speculative and not schedule_output.prefill and len(schedule_output.decode) > 0
+
+    def _run_speculative_decode_batch(self, seqs: list[Sequence]) -> dict:
+        spec_stats = {
+            "speculative_used": False,
+            "speculative_num_drafts": 0,
+            "speculative_num_draft_tokens": 0,
+            "speculative_num_accepted_tokens": 0,
+            "speculative_num_accepted_tokens_per_pos": [0] * self.speculative_k,
+            "speculative_committed_tokens": 0,
+        }
+        free_block_ids = list(self.scheduler.block_manager.free_block_ids)
+        next_free_idx = 0
+        speculative_seqs = []
+        borrowed_block_ids_batch = []
+        fallback_seqs = []
+
+        for seq in seqs:
+            required_blocks = self._required_num_blocks(len(seq) + self.speculative_k + 1)
+            needed_blocks = max(0, required_blocks - len(seq.block_table))
+            if next_free_idx + needed_blocks > len(free_block_ids):
+                fallback_seqs.append(seq)
+            else:
+                borrowed_block_ids = free_block_ids[next_free_idx: next_free_idx + needed_blocks]
+                next_free_idx += needed_blocks
+                speculative_seqs.append(seq)
+                borrowed_block_ids_batch.append(borrowed_block_ids)
+
+        if fallback_seqs:
+            decode_items = [(seq, 1) for seq in fallback_seqs]
+            decode_token_ids = self.model_runner.call("run", decode_items, False)
+            self.scheduler.postprocess(fallback_seqs, decode_token_ids)
+
+        if not speculative_seqs:
+            return spec_stats
+
+        results = self.model_runner.call("run_speculative_batch", speculative_seqs, borrowed_block_ids_batch)
+        for seq, borrowed_block_ids, result in zip(speculative_seqs, borrowed_block_ids_batch, results):
+            committed_token_ids, accepted_len, proposed_len = result
+            committed_token_ids, accepted_len, proposed_len, used_speculative = self._apply_speculative_decode(
+                seq,
+                borrowed_block_ids,
+                committed_token_ids,
+                accepted_len,
+                proposed_len,
+            )
+            spec_stats["speculative_used"] = spec_stats["speculative_used"] or used_speculative
+            spec_stats["speculative_num_drafts"] += 1
+            spec_stats["speculative_num_draft_tokens"] += proposed_len
+            spec_stats["speculative_num_accepted_tokens"] += accepted_len
+            for pos in range(min(accepted_len, self.speculative_k)):
+                spec_stats["speculative_num_accepted_tokens_per_pos"][pos] += 1
+            spec_stats["speculative_committed_tokens"] += len(committed_token_ids)
+        return spec_stats
 
     def _borrow_speculative_block_ids(self, seq: Sequence, proposed_len: int) -> list[int] | None:
         required_blocks = self._required_num_blocks(len(seq) + proposed_len)
@@ -246,6 +308,22 @@ class LLMEngine:
             return decode_token_ids, 0, 0, False
 
         committed_token_ids, accepted_len, proposed_len = self.model_runner.call("run_speculative", seq, borrowed_block_ids)
+        return self._apply_speculative_decode(
+            seq,
+            borrowed_block_ids,
+            committed_token_ids,
+            accepted_len,
+            proposed_len,
+        )
+
+    def _apply_speculative_decode(
+        self,
+        seq: Sequence,
+        borrowed_block_ids: list[int],
+        committed_token_ids: list[int],
+        accepted_len: int,
+        proposed_len: int,
+    ):
         original_block_count = len(seq.block_table)
         appended = 0
         for token_id in committed_token_ids:
@@ -266,8 +344,11 @@ class LLMEngine:
                 seq.status = SequenceStatus.FINISHED
                 self.scheduler.block_manager.deallocate(seq)
                 self.scheduler.running.remove(seq)
+                self.model_runner.invalidate_draft_state(seq.seq_id)
             else:
                 seq.status = SequenceStatus.RUNNING
+        elif seq.is_finished:
+            self.model_runner.invalidate_draft_state(seq.seq_id)
 
         return committed_token_ids[:appended], accepted_len, proposed_len, True
 

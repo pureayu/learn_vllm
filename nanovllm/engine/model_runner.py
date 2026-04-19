@@ -30,8 +30,11 @@ class ModelRunner:
         self.speculative_k = config.speculative_k
         self.draft_model = None
         self.draft_hf_config = None
-        self.draft_seq = None
-        self.draft_seq_id = None
+        self.max_draft_batch_size = max(1, min(config.max_num_seqs, 8))
+        self.draft_blocks_per_seq = 0
+        self.draft_seqs: dict[int, Sequence] = {}
+        self.draft_seq_slots: dict[int, int] = {}
+        self.free_draft_slots: list[int] = list(range(self.max_draft_batch_size))
 
         dist.init_process_group("nccl", "tcp://localhost:2333", world_size=self.world_size, rank=rank)
         torch.cuda.set_device(rank)
@@ -141,7 +144,8 @@ class ModelRunner:
         if self.enable_speculative:
             draft_num_kv_heads = self.draft_hf_config.num_key_value_heads
             draft_head_dim = getattr(self.draft_hf_config, "head_dim", self.draft_hf_config.hidden_size // self.draft_hf_config.num_attention_heads)
-            self.draft_num_kvcache_blocks = (config.max_model_len + self.speculative_k + self.block_size - 1) // self.block_size
+            self.draft_blocks_per_seq = (config.max_model_len + self.speculative_k + 1 + self.block_size - 1) // self.block_size
+            self.draft_num_kvcache_blocks = self.draft_blocks_per_seq * self.max_draft_batch_size
             draft_reserved_bytes = 2 * self.draft_hf_config.num_hidden_layers * self.draft_num_kvcache_blocks * self.block_size * draft_num_kv_heads * draft_head_dim * model_dtype.itemsize
 
         free, total = torch.cuda.mem_get_info()
@@ -167,6 +171,11 @@ class ModelRunner:
         block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
+
+    def _prepare_block_tables_from_lists(self, block_tables: list[list[int]]):
+        max_len = max(len(block_table) for block_table in block_tables)
+        padded = [block_table + [-1] * (max_len - len(block_table)) for block_table in block_tables]
+        return torch.tensor(padded, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
 
     def prepare_prefill(self, scheduled_items: list[tuple[Sequence, int]]):
         seqs = [seq for seq, _ in scheduled_items]
@@ -268,6 +277,36 @@ class ModelRunner:
         set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
         return input_ids, positions
 
+    def _prepare_decode_fast(
+        self,
+        input_ids_list: list[int],
+        positions_list: list[int],
+        slot_mapping_list: list[int],
+        context_lens_list: list[int],
+        block_tables_list: list[list[int]],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        input_ids = torch.tensor(input_ids_list, dtype=torch.int64, device="cuda")
+        positions = torch.tensor(positions_list, dtype=torch.int64, device="cuda")
+        slot_mapping = torch.tensor(slot_mapping_list, dtype=torch.int32, device="cuda")
+        context_lens = torch.tensor(context_lens_list, dtype=torch.int32, device="cuda")
+        block_tables = self._prepare_block_tables_from_lists(block_tables_list)
+        set_context(False, slot_mapping=slot_mapping, context_lens=context_lens, block_tables=block_tables)
+        return input_ids, positions
+
+    def _prepare_decode_fast_for_seqs(self, seqs: list[Sequence]) -> tuple[torch.Tensor, torch.Tensor]:
+        input_ids = []
+        positions = []
+        slot_mapping = []
+        context_lens = []
+        block_tables = []
+        for seq in seqs:
+            input_ids.append(seq.last_token)
+            positions.append(len(seq) - 1)
+            context_lens.append(len(seq))
+            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1)
+            block_tables.append(list(seq.block_table))
+        return self._prepare_decode_fast(input_ids, positions, slot_mapping, context_lens, block_tables)
+
     def prepare_sample(self, seqs: list[Sequence]):
         temperatures = []
         for seq in seqs:
@@ -285,6 +324,10 @@ class ModelRunner:
         return torch.multinomial(probs, num_samples=1).item()
 
     def _logits_to_probs(self, logits: torch.Tensor, temperature: float) -> torch.Tensor:
+        if temperature <= 1e-6:
+            probs = torch.zeros_like(logits, dtype=torch.float32)
+            probs[logits.argmax(dim=-1)] = 1.0
+            return probs
         return torch.softmax(logits.float() / temperature, dim=-1)
 
     def _required_num_blocks(self, num_tokens: int) -> int:
@@ -301,58 +344,185 @@ class ModelRunner:
         return shadow
 
     def _invalidate_draft_state(self, seq_id: int | None = None):
-        if seq_id is None or self.draft_seq_id == seq_id:
-            self.draft_seq = None
-            self.draft_seq_id = None
+        if seq_id is None:
+            self.draft_seqs.clear()
+            self.draft_seq_slots.clear()
+            self.free_draft_slots = list(range(self.max_draft_batch_size))
+            return
+        slot = self.draft_seq_slots.pop(seq_id, None)
+        self.draft_seqs.pop(seq_id, None)
+        if slot is not None:
+            self.free_draft_slots.append(slot)
+            self.free_draft_slots.sort()
 
     def invalidate_draft_state(self, seq_id: int | None = None):
         self._invalidate_draft_state(seq_id)
 
-    def _rebuild_draft_state(self, seq: Sequence):
-        draft_seq = self._build_shadow_sequence(seq)
-        draft_seq.block_table = list(range(self._required_num_blocks(len(draft_seq))))
-        draft_seq.num_computed_tokens = 0
-        if len(draft_seq) > 0:
-            input_ids, positions = self.prepare_prefill([(draft_seq, len(draft_seq))])
-            self.run_model_for(self.draft_model, input_ids, positions, True)
-            reset_context()
-        draft_seq.num_computed_tokens = len(draft_seq)
-        self.draft_seq = draft_seq
-        self.draft_seq_id = seq.seq_id
+    def _allocate_draft_slot(self, seq_id: int) -> int:
+        slot = self.draft_seq_slots.get(seq_id)
+        if slot is not None:
+            return slot
+        assert self.free_draft_slots, "no draft slot available"
+        slot = self.free_draft_slots.pop(0)
+        self.draft_seq_slots[seq_id] = slot
+        return slot
 
-    def _ensure_draft_state(self, seq: Sequence):
-        if (
-            self.draft_seq is None
-            or self.draft_seq_id != seq.seq_id
-            or self.draft_seq.token_ids != seq.token_ids
-        ):
-            self._rebuild_draft_state(seq)
+    def _draft_block_ids(self, slot: int, num_blocks: int) -> list[int]:
+        assert num_blocks <= self.draft_blocks_per_seq
+        start = slot * self.draft_blocks_per_seq
+        return list(range(start, start + num_blocks))
+
+    def _build_fresh_draft_execution_batch(self, seqs: list[Sequence]) -> list[Sequence]:
+        draft_seqs = []
+        for slot, seq in enumerate(seqs):
+            draft_seq = self._build_shadow_sequence(seq)
+            num_blocks = self._required_num_blocks(len(draft_seq))
+            draft_seq.block_table = self._draft_block_ids(slot, num_blocks)
+            draft_seq.num_computed_tokens = 0
+            draft_seqs.append(draft_seq)
+        if draft_seqs:
+            prefill_items = [(draft_seq, len(draft_seq)) for draft_seq in draft_seqs if len(draft_seq) > 0]
+            if prefill_items:
+                input_ids, positions = self.prepare_prefill(prefill_items)
+                self.run_model_for(self.draft_model, input_ids, positions, True)
+                reset_context()
+            for draft_seq in draft_seqs:
+                draft_seq.num_computed_tokens = len(draft_seq)
+        return draft_seqs
+
+    def _rebuild_draft_state_batch(self, seqs: list[Sequence]):
+        draft_seqs = []
+        for seq in seqs:
+            slot = self._allocate_draft_slot(seq.seq_id)
+            draft_seq = self._build_shadow_sequence(seq)
+            num_blocks = self._required_num_blocks(len(draft_seq))
+            draft_seq.block_table = self._draft_block_ids(slot, num_blocks)
+            draft_seq.num_computed_tokens = 0
+            self.draft_seqs[seq.seq_id] = draft_seq
+            draft_seqs.append(draft_seq)
+        if draft_seqs:
+            prefill_items = [(draft_seq, len(draft_seq)) for draft_seq in draft_seqs if len(draft_seq) > 0]
+            if prefill_items:
+                input_ids, positions = self.prepare_prefill(prefill_items)
+                self.run_model_for(self.draft_model, input_ids, positions, True)
+                reset_context()
+            for draft_seq in draft_seqs:
+                draft_seq.num_computed_tokens = max(0, len(draft_seq) - 1)
+
+    def _ensure_draft_state_batch(self, seqs: list[Sequence]) -> list[Sequence]:
+        rebuild = []
+        for seq in seqs:
+            draft_seq = self.draft_seqs.get(seq.seq_id)
+            if draft_seq is None or draft_seq.token_ids != seq.token_ids:
+                rebuild.append(seq)
+        if rebuild:
+            self._rebuild_draft_state_batch(rebuild)
+        return [self.draft_seqs[seq.seq_id] for seq in seqs]
 
     def _ensure_draft_capacity(self, seq: Sequence, extra_tokens: int):
         required_blocks = self._required_num_blocks(len(seq) + extra_tokens)
+        assert required_blocks <= self.draft_blocks_per_seq
         while len(seq.block_table) < required_blocks:
-            seq.block_table.append(len(seq.block_table))
+            seq.block_table.append(seq.block_table[-1] + 1 if seq.block_table else 0)
 
     def _run_draft_decode(self, seq: Sequence) -> tuple[torch.Tensor, int]:
-        input_ids, positions = self.prepare_decode([seq])
+        input_ids, positions = self._prepare_decode_fast_for_seqs([seq])
         logits = self.run_model_for(self.draft_model, input_ids, positions, False)[0]
-        probs = self._logits_to_probs(logits, seq.temperature)
-        token_id = self._sample_from_probs(probs)
+        if seq.temperature <= 1e-6:
+            token_id = logits.argmax(dim=-1).item()
+        else:
+            probs = self._logits_to_probs(logits, seq.temperature)
+            token_id = self._sample_from_probs(probs)
         reset_context()
         return logits, token_id
 
+    def _run_draft_decode_batch(self, seqs: list[Sequence]) -> tuple[torch.Tensor, list[int]]:
+        input_ids, positions = self._prepare_decode_fast_for_seqs(seqs)
+        logits = self.run_model_for(self.draft_model, input_ids, positions, False)
+        if all(seq.temperature <= 1e-6 for seq in seqs):
+            token_ids = logits.argmax(dim=-1).tolist()
+        else:
+            temperatures = self.prepare_sample(seqs)
+            token_ids = self.sampler(logits, temperatures).tolist()
+        reset_context()
+        return logits, token_ids
+
+    def _run_draft_decode_batch_multitoken(self, seqs: list[Sequence]) -> tuple[torch.Tensor, list[int]]:
+        input_ids = []
+        positions = []
+        context_lens = []
+        block_tables = []
+        for seq in seqs:
+            start = seq.num_computed_tokens
+            assert len(seq) - start == 2
+            input_ids.extend(seq[start:])
+            positions.extend(range(start, len(seq)))
+            context_lens.append(start)
+            block_tables.append(list(seq.block_table))
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, device="cuda")
+        positions = torch.tensor(positions, dtype=torch.int64, device="cuda")
+        context_lens = torch.tensor(context_lens, dtype=torch.int32, device="cuda")
+        block_tables = self._prepare_block_tables_from_lists(block_tables)
+        set_context(False, context_lens=context_lens, block_tables=block_tables, decode_query_len=2)
+        logits = self.run_model_for(self.draft_model, input_ids, positions, False).view(len(seqs), 2, -1)
+        last_logits = logits[:, -1, :]
+        if all(seq.temperature <= 1e-6 for seq in seqs):
+            token_ids = last_logits.argmax(dim=-1).tolist()
+        else:
+            temperatures = self.prepare_sample(seqs)
+            token_ids = self.sampler(last_logits, temperatures).tolist()
+        reset_context()
+        return last_logits, token_ids
+
     def _draft_propose(self, seq: Sequence) -> tuple[list[int], torch.Tensor]:
-        self._ensure_draft_state(seq)
-        proposed = []
-        draft_logits = []
+        proposed_batch, draft_logits = self._draft_propose_batch([seq])
+        return proposed_batch[0], draft_logits[0]
+
+    def _draft_propose_batch(self, seqs: list[Sequence]) -> tuple[list[list[int]], torch.Tensor]:
+        if self.speculative_k == 1:
+            draft_seqs = self._ensure_draft_state_batch(seqs)
+            pending_one = []
+            pending_two = []
+            pending_one_idx = []
+            pending_two_idx = []
+            for i, draft_seq in enumerate(draft_seqs):
+                self._ensure_draft_capacity(draft_seq, 1)
+                pending_tokens = len(draft_seq) - draft_seq.num_computed_tokens
+                if pending_tokens == 1:
+                    pending_one.append(draft_seq)
+                    pending_one_idx.append(i)
+                else:
+                    assert pending_tokens == 2
+                    pending_two.append(draft_seq)
+                    pending_two_idx.append(i)
+            logits_by_seq = [None] * len(seqs)
+            token_ids = [None] * len(seqs)
+            if pending_one:
+                logits, group_token_ids = self._run_draft_decode_batch(pending_one)
+                for idx, group_logits, token_id in zip(pending_one_idx, logits, group_token_ids):
+                    logits_by_seq[idx] = group_logits
+                    token_ids[idx] = token_id
+            if pending_two:
+                logits, group_token_ids = self._run_draft_decode_batch_multitoken(pending_two)
+                for idx, group_logits, token_id in zip(pending_two_idx, logits, group_token_ids):
+                    logits_by_seq[idx] = group_logits
+                    token_ids[idx] = token_id
+            proposed = [[token_id] for token_id in token_ids]
+            return proposed, torch.stack(logits_by_seq, dim=0).unsqueeze(1)
+
+        draft_seqs = self._build_fresh_draft_execution_batch(seqs)
+        proposed = [[] for _ in seqs]
+        draft_logits_steps = []
         for _ in range(self.speculative_k):
-            self._ensure_draft_capacity(self.draft_seq, 1)
-            logits, token_id = self._run_draft_decode(self.draft_seq)
-            draft_logits.append(logits)
-            proposed.append(token_id)
-            self.draft_seq.append_token(token_id)
-            self.draft_seq.num_computed_tokens += 1
-        return proposed, torch.stack(draft_logits, dim=0)
+            for draft_seq in draft_seqs:
+                self._ensure_draft_capacity(draft_seq, 1)
+            logits, token_ids = self._run_draft_decode_batch(draft_seqs)
+            draft_logits_steps.append(logits)
+            for i, token_id in enumerate(token_ids):
+                proposed[i].append(token_id)
+                draft_seqs[i].append_token(token_id)
+                draft_seqs[i].num_computed_tokens += 1
+        return proposed, torch.stack(draft_logits_steps, dim=1)
 
     def _verify_draft_tokens(self, seq: Sequence, draft_token_ids: list[int], borrowed_block_ids: list[int]) -> torch.Tensor:
         verify_seq = self._build_shadow_sequence(seq)
@@ -367,6 +537,101 @@ class ModelRunner:
         logits = self._compute_full_logits(self.model, hidden_states)
         reset_context()
         return logits
+
+    def _verify_draft_tokens_batch(
+        self,
+        seqs: list[Sequence],
+        draft_token_ids_batch: list[list[int]],
+        borrowed_block_ids_batch: list[list[int]],
+    ) -> list[torch.Tensor]:
+        verify_items = []
+        split_sizes = []
+        for seq, draft_token_ids, borrowed_block_ids in zip(seqs, draft_token_ids_batch, borrowed_block_ids_batch):
+            verify_seq = self._build_shadow_sequence(seq)
+            verify_seq.num_computed_tokens = max(0, seq.num_computed_tokens - 1)
+            verify_seq.block_table.extend(borrowed_block_ids)
+            for token_id in draft_token_ids:
+                verify_seq.append_token(token_id)
+            split_sizes.append(len(draft_token_ids) + 1)
+            verify_items.append((verify_seq, len(draft_token_ids) + 1))
+        input_ids, positions = self.prepare_prefill(verify_items)
+        hidden_states = self.run_model_for(self.model, input_ids, positions, True, return_hidden=True)
+        logits = self._compute_full_logits(self.model, hidden_states)
+        reset_context()
+        return list(torch.split(logits, split_sizes, dim=0))
+
+    def _verify_batch_k1(
+        self,
+        seqs: list[Sequence],
+        first_committed_token_ids: list[int],
+        borrowed_block_ids_batch: list[list[int]],
+    ) -> torch.Tensor | None:
+        if not seqs:
+            return None
+        input_ids = []
+        positions = []
+        slot_mapping = []
+        context_lens = []
+        block_tables = []
+        for seq, token_id, borrowed_block_ids in zip(seqs, first_committed_token_ids, borrowed_block_ids_batch):
+            next_pos = len(seq)
+            required_blocks = self._required_num_blocks(len(seq) + 1)
+            block_table = list(seq.block_table)
+            extra_blocks = max(0, required_blocks - len(block_table))
+            if extra_blocks > 0:
+                block_table.extend(borrowed_block_ids[:extra_blocks])
+            block_idx = next_pos // self.block_size
+            offset = next_pos % self.block_size
+            input_ids.append(token_id)
+            positions.append(next_pos)
+            context_lens.append(len(seq) + 1)
+            slot_mapping.append(block_table[block_idx] * self.block_size + offset)
+            block_tables.append(block_table)
+        input_ids, positions = self._prepare_decode_fast(
+            input_ids,
+            positions,
+            slot_mapping,
+            context_lens,
+            block_tables,
+        )
+        logits = self.run_model_for(self.model, input_ids, positions, False)
+        reset_context()
+        return logits
+
+    def _verify_batch_k1_flashdecode(
+        self,
+        seqs: list[Sequence],
+        draft_token_ids_batch: list[list[int]],
+        borrowed_block_ids_batch: list[list[int]],
+    ) -> torch.Tensor:
+        input_ids = []
+        positions = []
+        context_lens = []
+        block_tables = []
+        for seq, draft_token_ids, borrowed_block_ids in zip(seqs, draft_token_ids_batch, borrowed_block_ids_batch):
+            required_blocks = self._required_num_blocks(len(seq) + 1)
+            block_table = list(seq.block_table)
+            extra_blocks = max(0, required_blocks - len(block_table))
+            if extra_blocks > 0:
+                block_table.extend(borrowed_block_ids[:extra_blocks])
+            input_ids.extend([seq.last_token, draft_token_ids[0]])
+            positions.extend([len(seq) - 1, len(seq)])
+            context_lens.append(len(seq) - 1)
+            block_tables.append(block_table)
+
+        input_ids = torch.tensor(input_ids, dtype=torch.int64, device="cuda")
+        positions = torch.tensor(positions, dtype=torch.int64, device="cuda")
+        context_lens = torch.tensor(context_lens, dtype=torch.int32, device="cuda")
+        block_tables = self._prepare_block_tables_from_lists(block_tables)
+        set_context(
+            False,
+            context_lens=context_lens,
+            block_tables=block_tables,
+            decode_query_len=2,
+        )
+        logits = self.run_model_for(self.model, input_ids, positions, False)
+        reset_context()
+        return logits.view(len(seqs), 2, -1)
 
     def _sample_residual_token(
         self,
@@ -409,6 +674,81 @@ class ModelRunner:
         committed_token_ids.append(bonus_token_id)
         return committed_token_ids, accepted_len
 
+    def _rejection_sample_batch_k1(
+        self,
+        draft_token_ids_batch: list[list[int]],
+        first_committed_token_ids: list[int],
+        accepted_mask: list[bool],
+        accepted_bonus_token_ids: list[int],
+    ) -> list[tuple[list[int], int, int]]:
+        draft_token_ids = [token_ids[0] for token_ids in draft_token_ids_batch]
+        outputs = []
+        accepted_bonus_idx = 0
+        for draft_token_id, first_committed_token_id, accepted in zip(draft_token_ids, first_committed_token_ids, accepted_mask):
+            if accepted:
+                bonus_token_id = accepted_bonus_token_ids[accepted_bonus_idx]
+                accepted_bonus_idx += 1
+                outputs.append(([draft_token_id, bonus_token_id], 1, 1))
+            else:
+                outputs.append(([first_committed_token_id], 0, 1))
+        return outputs
+
+    def _select_first_token_batch_k1(
+        self,
+        seqs: list[Sequence],
+        draft_token_ids_batch: list[list[int]],
+        draft_logits_batch: torch.Tensor,
+        target_logits: torch.Tensor,
+    ) -> tuple[list[int], list[bool]]:
+        if all(seq.temperature <= 1e-6 for seq in seqs):
+            target_token_ids = target_logits.argmax(dim=-1)
+            draft_token_ids = torch.tensor(
+                [token_ids[0] for token_ids in draft_token_ids_batch],
+                device=target_logits.device,
+                dtype=target_token_ids.dtype,
+            )
+            accepted_mask = target_token_ids.eq(draft_token_ids)
+            first_committed = torch.where(accepted_mask, draft_token_ids, target_token_ids)
+            return first_committed.tolist(), accepted_mask.tolist()
+
+        first_committed_token_ids = []
+        accepted_mask = []
+        for i, (seq, draft_token_ids) in enumerate(zip(seqs, draft_token_ids_batch)):
+            draft_token_id = draft_token_ids[0]
+            temperature = seq.temperature
+            if temperature <= 1e-6:
+                target_token_id = target_logits[i].argmax().item()
+                accepted = draft_token_id == target_token_id
+                first_committed_token_ids.append(draft_token_id if accepted else target_token_id)
+                accepted_mask.append(accepted)
+                continue
+            draft_probs = self._logits_to_probs(draft_logits_batch[i, 0], temperature)
+            target_probs = self._logits_to_probs(target_logits[i], temperature)
+            draft_prob = draft_probs[draft_token_id].item()
+            target_prob = target_probs[draft_token_id].item()
+            accept_prob = min(1.0, target_prob / max(draft_prob, 1e-12))
+            if torch.rand((), device=target_logits.device).item() <= accept_prob:
+                first_committed_token_ids.append(draft_token_id)
+                accepted_mask.append(True)
+            else:
+                first_committed_token_ids.append(self._sample_residual_token(target_probs, draft_probs))
+                accepted_mask.append(False)
+        return first_committed_token_ids, accepted_mask
+
+    def _update_draft_state_after_k1(
+        self,
+        seqs: list[Sequence],
+        outputs: list[tuple[list[int], int, int]],
+    ):
+        for seq, (committed_token_ids, accepted_len, _) in zip(seqs, outputs):
+            draft_seq = self.draft_seqs.get(seq.seq_id)
+            if draft_seq is None or not committed_token_ids:
+                continue
+            for token_id in committed_token_ids:
+                self._ensure_draft_capacity(draft_seq, 1)
+                draft_seq.append_token(token_id)
+            draft_seq.num_computed_tokens = max(0, len(draft_seq) - len(committed_token_ids))
+
     def run_speculative(self, seq: Sequence, borrowed_block_ids: list[int]):
         draft_token_ids, draft_logits = self._draft_propose(seq)
         target_logits = self._verify_draft_tokens(seq, draft_token_ids, borrowed_block_ids)
@@ -418,8 +758,87 @@ class ModelRunner:
             draft_logits,
             target_logits,
         )
-        self._invalidate_draft_state(seq.seq_id)
         return committed_token_ids, accepted_len, len(draft_token_ids)
+
+    def run_speculative_batch(self, seqs: list[Sequence], borrowed_block_ids_batch: list[list[int]]):
+        outputs = []
+        chunk_seqs = []
+        chunk_borrowed_block_ids = []
+        for seq, borrowed_block_ids in zip(seqs, borrowed_block_ids_batch):
+            if len(chunk_seqs) >= self.max_draft_batch_size:
+                outputs.extend(self._run_speculative_batch_chunk(chunk_seqs, chunk_borrowed_block_ids))
+                chunk_seqs = []
+                chunk_borrowed_block_ids = []
+            chunk_seqs.append(seq)
+            chunk_borrowed_block_ids.append(borrowed_block_ids)
+        if chunk_seqs:
+            outputs.extend(self._run_speculative_batch_chunk(chunk_seqs, chunk_borrowed_block_ids))
+        return outputs
+
+    def _run_speculative_batch_chunk(self, seqs: list[Sequence], borrowed_block_ids_batch: list[list[int]]):
+        draft_token_ids_batch, draft_logits_batch = self._draft_propose_batch(seqs)
+        if self.speculative_k == 1:
+            accepted_bonus_token_ids = []
+            if all(seq.temperature <= 1e-6 for seq in seqs):
+                verify_logits = self._verify_batch_k1_flashdecode(
+                    seqs,
+                    draft_token_ids_batch,
+                    borrowed_block_ids_batch,
+                )
+                verify_first_token_ids = verify_logits[:, 0, :].argmax(dim=-1)
+                draft_token_ids = torch.tensor(
+                    [token_ids[0] for token_ids in draft_token_ids_batch],
+                    device=verify_logits.device,
+                    dtype=verify_first_token_ids.dtype,
+                )
+                accepted_mask_tensor = verify_first_token_ids.eq(draft_token_ids)
+                first_committed_token_ids_tensor = torch.where(accepted_mask_tensor, draft_token_ids, verify_first_token_ids)
+                first_committed_token_ids = first_committed_token_ids_tensor.tolist()
+                accepted_mask = accepted_mask_tensor.tolist()
+                if accepted_mask_tensor.any():
+                    accepted_bonus_token_ids = verify_logits[:, 1, :][accepted_mask_tensor].argmax(dim=-1).tolist()
+            else:
+                input_ids, positions = self._prepare_decode_fast_for_seqs(seqs)
+                target_logits = self.run_model_for(self.model, input_ids, positions, False)
+                reset_context()
+                first_committed_token_ids, accepted_mask = self._select_first_token_batch_k1(
+                    seqs,
+                    draft_token_ids_batch,
+                    draft_logits_batch,
+                    target_logits,
+                )
+                accepted_seqs = [seq for seq, accepted in zip(seqs, accepted_mask) if accepted]
+                accepted_first_token_ids = [token_id for token_id, accepted in zip(first_committed_token_ids, accepted_mask) if accepted]
+                accepted_borrowed_block_ids = [block_ids for block_ids, accepted in zip(borrowed_block_ids_batch, accepted_mask) if accepted]
+                bonus_logits = self._verify_batch_k1(accepted_seqs, accepted_first_token_ids, accepted_borrowed_block_ids)
+                if bonus_logits is not None:
+                    for seq, logits in zip(accepted_seqs, bonus_logits):
+                        bonus_probs = self._logits_to_probs(logits, seq.temperature)
+                        accepted_bonus_token_ids.append(self._sample_from_probs(bonus_probs))
+            outputs = self._rejection_sample_batch_k1(
+                draft_token_ids_batch,
+                first_committed_token_ids,
+                accepted_mask,
+                accepted_bonus_token_ids,
+            )
+            self._update_draft_state_after_k1(seqs, outputs)
+        else:
+            target_logits_batch = self._verify_draft_tokens_batch(seqs, draft_token_ids_batch, borrowed_block_ids_batch)
+            outputs = []
+            for seq, draft_token_ids, draft_logits, target_logits in zip(
+                seqs,
+                draft_token_ids_batch,
+                draft_logits_batch,
+                target_logits_batch,
+            ):
+                committed_token_ids, accepted_len = self._rejection_sample(
+                    seq,
+                    draft_token_ids,
+                    draft_logits,
+                    target_logits,
+                )
+                outputs.append((committed_token_ids, accepted_len, len(draft_token_ids)))
+        return outputs
 
     @torch.inference_mode()
     def run_model_for(self, model, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool, return_hidden: bool = False):
@@ -441,10 +860,9 @@ class ModelRunner:
         hidden_states = model(input_ids, positions)
         if return_hidden:
             return hidden_states
-        if model is self.model or is_prefill:
+        if hasattr(model, "compute_logits"):
             return model.compute_logits(hidden_states)
-        else:
-            return self._compute_full_logits(model, hidden_states)
+        return self._compute_full_logits(model, hidden_states)
 
     def run_model(self, input_ids: torch.Tensor, positions: torch.Tensor, is_prefill: bool):
         return self.run_model_for(self.model, input_ids, positions, is_prefill)
